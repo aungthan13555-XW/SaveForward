@@ -444,11 +444,14 @@ app.post("/", async (req, res) => {
         `🕤 09:30 Check: ${runState.no_effective_done ? "Completed" : "Not completed"}\\n` +
         `🕙 10:00 Final Check: ${runState.overtime_finalized ? "Completed" : "Not completed"}\\n` +
         `🔐 Attendance Secret: ${ATTENDANCE_INGEST_SECRET ? "Configured" : "Missing"}\\n\\n` +
-        `Choose a safe test action below:`,
+        `Select a test (test messages only; no real attendance/overtime records changed):`,
         { reply_markup: { inline_keyboard: [
-          [{ text: "🔄 Refresh Status", callback_data: "test:status" }],
-          [{ text: "📨 Test Forwarding Group", callback_data: "test:forward_group" }],
-          [{ text: "📨 Test Attendance Group", callback_data: "test:attendance_group" }]
+          [{ text: "📋 No Effective Report", callback_data: "test:no_effective" },
+           { text: "⏱ 30-Minute Overtime", callback_data: "test:overtime" }],
+          [{ text: "⚠️ Early Check-out Alert", callback_data: "test:early_checkout" },
+           { text: "🕙 10:00 Completion Check", callback_data: "test:completion" }],
+          [{ text: "💾 Volume Persistence", callback_data: "test:volume" },
+           { text: "🔄 Refresh Status", callback_data: "test:status" }]
         ] } }
       );
       return res.send("ok");
@@ -479,6 +482,11 @@ app.post("/", async (req, res) => {
         return res.send("ok");
       }
 
+      if (callbackData.startsWith("test:") && query.message?.chat?.type !== "private") {
+        await sendMessage(query.message.chat.id, "⛔ Please run /test in the bot private chat.");
+        return res.send("ok");
+      }
+
       if (callbackData === "test:status") {
         const testStats = readData();
         const testToday = getDate(0);
@@ -497,6 +505,60 @@ app.post("/", async (req, res) => {
           `🕙 10:00 Final Check: ${runState.overtime_finalized ? "Completed" : "Not completed"}\\n` +
           `🔐 Attendance Secret: ${ATTENDANCE_INGEST_SECRET ? "Configured" : "Missing"}`
         );
+      } else if (callbackData === "test:no_effective") {
+        const sent = await sendMessage(GROUP_ID,
+          `🧪 <b>Test No Effective Report</b>\\n` +
+          `This is a simulated report preview. No employee was marked ineffective and no overtime task was created.`
+        );
+        await sendMessage(query.message.chat.id, sent ?
+          "✅ No Effective Report test sent to the forwarding group. No real records changed." :
+          "❌ Test failed: check SaveForward bot permissions in the forwarding group.");
+      } else if (callbackData === "test:overtime") {
+        const sent = await sendMessage(ATTENDANCE_GROUP_ID,
+          `🧪 <b>Test 30-Minute Overtime</b>\\n` +
+          `⚠️ Simulated test: a 30-minute overtime task would be assigned after a No Effective report.\\n` +
+          `No real employee task or attendance record was created.`
+        );
+        await sendMessage(query.message.chat.id, sent ?
+          "✅ 30-Minute Overtime test sent to the attendance group. No real task created." :
+          "❌ Test failed: check SaveForward bot permissions in the attendance group.");
+      } else if (callbackData === "test:early_checkout") {
+        const sent = await sendMessage(ATTENDANCE_GROUP_ID,
+          `🧪 <b>Test Early Check-out Alert</b>\\n` +
+          `⚠️ You haven't finished your overtime work yet, please continue working overtime ⚠️\\n` +
+          `This is a simulated early check-out alert. No real checkout event was processed.`
+        );
+        await sendMessage(query.message.chat.id, sent ?
+          "✅ Early Check-out Alert test sent to the attendance group. No real checkout was processed." :
+          "❌ Test failed: check SaveForward bot permissions in the attendance group.");
+      } else if (callbackData === "test:completion") {
+        const sent = await sendMessage(ATTENDANCE_GROUP_ID,
+          `🧪 <b>Test 10:00 Completion Check</b>\\n` +
+          `⏰ Simulated 10:00 AM Yangon deadline check.\\n` +
+          `This message previews the overdue-task notification. No real task status was changed.`
+        );
+        await sendMessage(query.message.chat.id, sent ?
+          "✅ 10:00 Completion Check test sent to the attendance group. No real task status changed." :
+          "❌ Test failed: check SaveForward bot permissions in the attendance group.");
+      } else if (callbackData === "test:volume") {
+        const volumeFile = FILE;
+        const before = readData();
+        const marker = `admin_test_${Date.now()}`;
+        try {
+          before._admin_test_persistence = { marker, checkedAt: new Date().toISOString() };
+          writeData(before);
+          const after = readData();
+          const passed = after._admin_test_persistence?.marker === marker;
+          delete after._admin_test_persistence;
+          writeData(after);
+          await sendMessage(query.message.chat.id, passed ?
+            `✅ Volume Persistence test passed.\\nData file: ${volumeFile}\\nTest marker was written, read back, and removed.` :
+            `❌ Volume Persistence test failed. Marker could not be read back from ${volumeFile}.`);
+        } catch (e) {
+          console.error("Volume persistence test failed:", e);
+          await sendMessage(query.message.chat.id,
+            `❌ Volume Persistence test failed: ${escapeHtml(e.message || "write/read error")}`);
+        }
       } else if (callbackData === "test:forward_group") {
         const sent = await sendMessage(GROUP_ID,
           "🧪 <b>SaveForward Test</b>\\nAdmin-triggered test message. Normal forwarding statistics are not changed."
