@@ -1,6 +1,7 @@
 import express from "express";
 import fetch from "node-fetch";
 import fs from "fs";
+import path from "path";
 
 const app = express();
 app.use(express.json());
@@ -10,7 +11,15 @@ const ADMIN_IDS = (process.env.ADMIN_IDS || "").split(",").map(id => id.trim()).
 // ====== 环境变量 ======
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const GROUP_ID = process.env.GROUP_ID; // ⚠️ 不要 parseInt
-const FILE = "./data.json";
+// Railway: mount a Volume at /data and set DATA_FILE=/data/data.json.
+const FILE = process.env.DATA_FILE ||
+  (process.env.RAILWAY_VOLUME_MOUNT_PATH
+    ? path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH, "data.json")
+    : "./data.json");
+fs.mkdirSync(path.dirname(path.resolve(FILE)), { recursive: true });
+if (process.env.NODE_ENV === "production" && !process.env.DATA_FILE && !process.env.RAILWAY_VOLUME_MOUNT_PATH) {
+  console.warn("⚠️ No persistent volume path detected. Set DATA_FILE=/data/data.json and mount a Railway Volume at /data.");
+}
 
 // ====== 基础检查 ======
 if (!BOT_TOKEN || !GROUP_ID) {
@@ -22,35 +31,36 @@ if (!BOT_TOKEN || !GROUP_ID) {
 function readData() {
   try {
     if (!fs.existsSync(FILE)) return {};
-    return JSON.parse(fs.readFileSync(FILE));
+    const raw = fs.readFileSync(FILE, "utf8");
+    if (!raw.trim()) return {};
+    return JSON.parse(raw);
   } catch (e) {
-    console.error("❌ 读取 JSON 失败", e);
-    return {};
+    // Never silently replace a damaged data file with {}, which could erase history.
+    console.error("❌ 读取 JSON 失败，停止本次操作以保护历史数据:", e);
+    throw e;
   }
 }
 
 function writeData(data) {
+  const tempFile = `${FILE}.tmp`;
   try {
-    fs.writeFileSync(FILE, JSON.stringify(data, null, 2));
+    fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), "utf8");
+    fs.renameSync(tempFile, FILE);
   } catch (e) {
-    console.error("❌ 写入 JSON 失败", e);
+    console.error("❌ 写入持久化 JSON 失败:", e);
+    try { if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile); } catch {}
+    throw e;
   }
 }
 
 // ====== 获取日期 ======
 function getDate(offset = 0) {
-  const d = new Date();
-
-  // ✅ 一次性加 6小时30分钟（= 390分钟）
-  d.setMinutes(d.getMinutes() + 390);
-
-  d.setDate(d.getDate() + offset);
-
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-
-  return `${year}-${month}-${day}`;
+  const base = new Date(Date.now() + offset * 86400000);
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Yangon", year: "numeric", month: "2-digit", day: "2-digit"
+  }).formatToParts(base);
+  const v = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  return `${v.year}-${v.month}-${v.day}`;
 }
 // ====== Telegram API ======
 async function telegramApi(method, payload) {
@@ -207,6 +217,19 @@ app.post("/", async (req, res) => {
   try {
     console.log("📩 收到更新:", JSON.stringify(req.body));
 
+    // ====== 管理员首次启动 Bot：允许 Bot 向管理员私聊发送 Cancel 按钮 ======
+    if (req.body.message?.chat?.type === "private" && req.body.message?.text?.trim() === "/start") {
+      const starterId = String(req.body.message.from?.id || "");
+      if (ADMIN_IDS.includes(starterId)) {
+        await sendMessage(starterId,
+          "✅ Admin control is enabled. You will receive a private Cancel button for each successful forward.\nOnly configured ADMIN_IDS can cancel."
+        );
+      } else {
+        await sendMessage(starterId, "⛔ You are not listed in ADMIN_IDS.");
+      }
+      return res.send("ok");
+    }
+
     // ====== 管理员 Cancel 按钮回调 ======
     if (req.body.callback_query) {
       const query = req.body.callback_query;
@@ -231,7 +254,7 @@ app.post("/", async (req, res) => {
         current.pending_cancel[adminId] = { fingerprint, requestedAt: Date.now() };
         writeData(current);
         await sendMessage(query.message.chat.id,
-          `Please reply to this message with the cancellation reason.\\n\\nUser: ${record.userName} (${record.userId})\\nForward time: ${record.forwardTime || "N/A"}`,
+          `Please reply to this message with the cancellation reason.\n\nUser: ${escapeHtml(record.userName)} (${record.userId})\nForward time: ${record.forwardTime || "N/A"}`,
           { reply_markup: { force_reply: true, selective: true } }
         );
       }
@@ -247,6 +270,10 @@ app.post("/", async (req, res) => {
       const current = readData();
       const pending = current.pending_cancel?.[senderId];
       if (pending && msg.text) {
+        if (!msg.text.trim()) {
+          await sendMessage(msg.chat.id, "Please enter a cancellation reason (not empty).");
+          return res.send("ok");
+        }
         const record = current.history?.[pending.fingerprint];
         if (!record || record.cancelled) {
           delete current.pending_cancel[senderId];
@@ -288,21 +315,21 @@ app.post("/", async (req, res) => {
         const cancelCount = userStats.cancelCount;
         const cancelTime = getYangonDateTime();
         const updateText =
-          `❌ <b>Forward Cancelled</b>\\n` +
-          `👤 User: ${record.userName} (${record.userId})\\n` +
-          `📅 Forward Date: ${record.forwardDate || "N/A"}\\n` +
-          `🕒 Forward Time: ${record.forwardTime || "N/A"}\\n` +
-          `🌅 Today: ${todayCount}\\n` +
-          `🌃 Yesterday: ${yesterdayCount}\\n` +
-          `🧮 Month: ${monthCount}\\n` +
-          `❌ Cancel: ${cancelCount}\\n` +
-          `❌ Cancel Reason: ${escapeHtml(record.cancelReason)}\\n` +
+          `❌ <b>Forward Cancelled</b>\n` +
+          `👤 User: ${escapeHtml(record.userName)} (${record.userId})\n` +
+          `📅 Forward Date: ${record.forwardDate || "N/A"}\n` +
+          `🕒 Forward Time: ${record.forwardTime || "N/A"}\n` +
+          `🌅 Today: ${todayCount}\n` +
+          `🌃 Yesterday: ${yesterdayCount}\n` +
+          `🧮 Month: ${monthCount}\n` +
+          `❌ Cancel: ${cancelCount}\n` +
+          `❌ Cancel Reason: ${escapeHtml(record.cancelReason)}\n` +
           `🕒 Cancelled At: ${cancelTime}`;
+        let edited = false;
         if (record.groupMessageId) {
-          await editMessageText(GROUP_ID, record.groupMessageId, updateText);
-        } else {
-          await sendMessage(GROUP_ID, updateText);
+          edited = await editMessageText(GROUP_ID, record.groupMessageId, updateText);
         }
+        if (!edited) await sendMessage(GROUP_ID, updateText);
         await sendMessage(msg.chat.id, `✅ Cancel completed. Month count: ${monthCount}; Cancel: ${cancelCount}.`);
         return res.send("ok");
       }
@@ -371,9 +398,10 @@ if (
     );
   }
 }
-    const userName =
+    const rawUserName =
       msg.from.username ||
       `${msg.from.first_name || ""} ${msg.from.last_name || ""}`.trim();
+    const userName = escapeHtml(rawUserName || userId);
 
     // 群内任意正常发言也会自动补登记，兼容部署前已在群里的老员工。
     registerGroupMember(stats, msg.from);
@@ -382,7 +410,8 @@ if (
 // ====== 只统计转发 ======
 if (msg.forward_date) {
   const userId = msg.from.id.toString();
-  const userName = msg.from.username || `${msg.from.first_name || ""} ${msg.from.last_name || ""}`.trim();
+  const rawUserName = msg.from.username || `${msg.from.first_name || ""} ${msg.from.last_name || ""}`.trim();
+  const userName = escapeHtml(rawUserName || userId);
   
   // 1. 生成消息指纹（查重用）
   const msgFingerprint = msg.forward_from_chat 
@@ -453,13 +482,14 @@ if (msg.forward_date) {
 
     const cancelCount = Number(stats[month][userId].cancelCount || 0);
     const text =
-      `👤 User: ${userName} (${userId})\\n` +
-      `📅 Date: ${today}\\n` +
-      `🕒 Time: ${forwardTime}\\n` +
-      `🌅 Today: ${todayCount}\\n` +
-      `🌃 Yesterday: ${yesterdayCount}\\n` +
-      `🧮 Month: ${monthCount}\\n` +
-      `❌ Cancel: ${cancelCount}`;
+      `👤 User: ${userName} (${userId})\n` +
+      `📅 Date: ${today}\n` +
+      `🕒 Time: ${forwardTime}\n` +
+      `🌅 Today: ${todayCount}\n` +
+      `🌃 Yesterday: ${yesterdayCount}\n` +
+      `🧮 Month: ${monthCount}\n` +
+      `❌ Cancel: ${cancelCount}\n` +
+      `❌ Cancel Reason: None`;
 
     const groupMessage = await sendMessage(chatId, text);
     if (groupMessage?.message_id) {
@@ -469,10 +499,13 @@ if (msg.forward_date) {
 
     // 仅向 Railway ADMIN_IDS 中配置的管理员私聊发送 Cancel 控制按钮
     for (const adminId of ADMIN_IDS) {
-      await sendMessage(adminId,
-        `🛡 <b>Forward cancellation control</b>\\n👤 User: ${userName} (${userId})\\n📅 Date: ${today}\\n🕒 Time: ${forwardTime}\\n🧮 Month: ${monthCount}`,
+      const controlMessage = await sendMessage(adminId,
+        `🛡 <b>Forward cancellation control</b>\n👤 User: ${userName} (${userId})\n📅 Date: ${today}\n🕒 Time: ${forwardTime}\n🧮 Month: ${monthCount}`,
         { reply_markup: { inline_keyboard: [[{ text: "❌ Cancel this forward", callback_data: `cancel:${msgFingerprint}` }]] } }
       );
+      if (!controlMessage) {
+        console.warn(`⚠️ Cannot DM admin ${adminId}. Admin must open the bot and send /start once.`);
+      }
     }
   } else {
     // 后续图片只存数据，不回话
@@ -493,6 +526,8 @@ const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
   console.log(`🚀 Server running on port ${PORT}`);
+  console.log(`💾 Data file: ${FILE}`);
+  console.log(`🛡 Configured admin IDs: ${ADMIN_IDS.length}`);
 });
 
 // ====== 每天定时检查 ======
