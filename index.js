@@ -408,6 +408,31 @@ app.post("/api/integrations/attendance/events", async (req, res) => {
   }
 });
 
+// ====== /test 隔离测试数据：调用真实通知逻辑，结束后恢复原始业务数据 ======
+async function withIsolatedAdminTestData(runTest) {
+  const original = readData();
+  const testUserId = "999999999999";
+  const testUserName = "SaveForward Test Employee";
+  const today = getDate(0);
+  const fixture = {
+    active_members: {
+      [testUserId]: {
+        name: testUserName, username: "", firstName: testUserName,
+        lastName: "", active: true, joinedOrSeenAt: Date.now()
+      }
+    },
+    history: [],
+    overtime_tasks: { [today]: {} },
+    scheduler_runs: {}
+  };
+  try {
+    writeData(fixture);
+    return await runTest({ testUserId, testUserName, today });
+  } finally {
+    writeData(original);
+  }
+}
+
 // ====== webhook 测试 ======
 app.get("/", (req, res) => {
   res.send("🤖 Bot is running");
@@ -446,12 +471,12 @@ app.post("/", async (req, res) => {
         `🔐 Attendance Secret: ${ATTENDANCE_INGEST_SECRET ? "Configured" : "Missing"}\\n\\n` +
         `Select a test (test messages only; no real attendance/overtime records changed):`,
         { reply_markup: { inline_keyboard: [
-          [{ text: "📋 No Effective Report", callback_data: "test:no_effective" },
-           { text: "⏱ 30-Minute Overtime", callback_data: "test:overtime" }],
-          [{ text: "⚠️ Early Check-out Alert", callback_data: "test:early_checkout" },
-           { text: "🕙 10:00 Completion Check", callback_data: "test:completion" }],
-          [{ text: "💾 Volume Persistence", callback_data: "test:volume" },
-           { text: "🔄 Refresh Status", callback_data: "test:status" }]
+          [{ text: "📋 No Effective Report", callback_data: "test:no_effective" }],
+          [{ text: "⏱ 30-Minute Overtime", callback_data: "test:overtime" }],
+          [{ text: "⚠️ Early Check-out Alert", callback_data: "test:early_checkout" }],
+          [{ text: "🕙 10:00 Completion Check", callback_data: "test:completion" }],
+          [{ text: "💾 Volume Persistence", callback_data: "test:volume" }],
+          [{ text: "🔄 Refresh Status", callback_data: "test:status" }]
         ] } }
       );
       return res.send("ok");
@@ -506,40 +531,54 @@ app.post("/", async (req, res) => {
           `🔐 Attendance Secret: ${ATTENDANCE_INGEST_SECRET ? "Configured" : "Missing"}`
         );
       } else if (callbackData === "test:no_effective") {
-        const sent = await sendMessage(GROUP_ID,
-          `🧪 <b>Test No Effective Report</b>\\n` +
-          `This is a simulated report preview. No employee was marked ineffective and no overtime task was created.`
-        );
-        await sendMessage(query.message.chat.id, sent ?
-          "✅ No Effective Report test sent to the forwarding group. No real records changed." :
-          "❌ Test failed: check SaveForward bot permissions in the forwarding group.");
+        const result = await withIsolatedAdminTestData(async () => await checkNoForwardUsers());
+        await sendMessage(query.message.chat.id, result.sent ?
+          "✅ No Effective Report: the real report format and production check function were executed." :
+          "❌ No Effective Report could not be sent. Check forwarding group permissions.");
       } else if (callbackData === "test:overtime") {
-        const sent = await sendMessage(ATTENDANCE_GROUP_ID,
-          `🧪 <b>Test 30-Minute Overtime</b>\\n` +
-          `⚠️ Simulated test: a 30-minute overtime task would be assigned after a No Effective report.\\n` +
-          `No real employee task or attendance record was created.`
-        );
-        await sendMessage(query.message.chat.id, sent ?
-          "✅ 30-Minute Overtime test sent to the attendance group. No real task created." :
-          "❌ Test failed: check SaveForward bot permissions in the attendance group.");
+        const result = await withIsolatedAdminTestData(async () => await checkNoForwardUsers());
+        await sendMessage(query.message.chat.id, result.sent ?
+          "✅ 30-Minute Overtime: the production No Effective workflow created its 30-minute task and sent the real report format. Test data has been restored." :
+          "❌ 30-Minute Overtime test could not complete. Check forwarding group permissions.");
       } else if (callbackData === "test:early_checkout") {
-        const sent = await sendMessage(ATTENDANCE_GROUP_ID,
-          `🧪 <b>Test Early Check-out Alert</b>\\n` +
-          `⚠️ You haven't finished your overtime work yet, please continue working overtime ⚠️\\n` +
-          `This is a simulated early check-out alert. No real checkout event was processed.`
-        );
-        await sendMessage(query.message.chat.id, sent ?
-          "✅ Early Check-out Alert test sent to the attendance group. No real checkout was processed." :
-          "❌ Test failed: check SaveForward bot permissions in the attendance group.");
+        const result = await withIsolatedAdminTestData(async ({ testUserId, testUserName, today }) => {
+          const stats = readData();
+          const task = {
+            userId: testUserId, userName: testUserName, reportDate: today,
+            checkedOut: false, completed: false, alerted: false, active: true,
+            status: "pending", requiredMinutes: 30, createdAt: Date.now()
+          };
+          if (!stats.overtime_tasks) stats.overtime_tasks = {};
+          if (!stats.overtime_tasks[today]) stats.overtime_tasks[today] = {};
+          stats.overtime_tasks[today][testUserId] = task;
+          writeData(stats);
+
+          // Same alert body and mention format as the live checkout integration.
+          const alert =
+            `⚠️ <a href="tg://user?id=${testUserId}">${escapeHtml(testUserName)}</a> (ID: <code>${testUserId}</code>)\\n` +
+            `⚠️ You haven't finished your overtime work yet, please continue working overtime ⚠️`;
+          return await sendMessage(ATTENDANCE_GROUP_ID, alert);
+        });
+        await sendMessage(query.message.chat.id, result ?
+          "✅ Early Check-out Alert: the live checkout alert format was sent using an isolated test employee." :
+          "❌ Early Check-out Alert could not be sent. Check attendance group permissions.");
       } else if (callbackData === "test:completion") {
-        const sent = await sendMessage(ATTENDANCE_GROUP_ID,
-          `🧪 <b>Test 10:00 Completion Check</b>\\n` +
-          `⏰ Simulated 10:00 AM Yangon deadline check.\\n` +
-          `This message previews the overdue-task notification. No real task status was changed.`
-        );
-        await sendMessage(query.message.chat.id, sent ?
-          "✅ 10:00 Completion Check test sent to the attendance group. No real task status changed." :
-          "❌ Test failed: check SaveForward bot permissions in the attendance group.");
+        const result = await withIsolatedAdminTestData(async ({ testUserId, testUserName, today }) => {
+          const stats = readData();
+          if (!stats.overtime_tasks) stats.overtime_tasks = {};
+          if (!stats.overtime_tasks[today]) stats.overtime_tasks[today] = {};
+          stats.overtime_tasks[today][testUserId] = {
+            userId: testUserId, userName: testUserName, reportDate: today,
+            checkedOut: false, completed: false, alerted: false, active: true,
+            status: "pending", requiredMinutes: 30, createdAt: Date.now()
+          };
+          writeData(stats);
+          await finalizeOvertimeTasks(today);
+          return true;
+        });
+        await sendMessage(query.message.chat.id,
+          result ? "✅ 10:00 Completion Check: the production finalization function and real overdue-notice format were executed. Test data has been restored." :
+          "❌ 10:00 Completion Check failed.");
       } else if (callbackData === "test:volume") {
         const volumeFile = FILE;
         const before = readData();
