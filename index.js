@@ -64,6 +64,23 @@ function getDate(offset = 0) {
   const v = Object.fromEntries(parts.map(p => [p.type, p.value]));
   return `${v.year}-${v.month}-${v.day}`;
 }
+
+function getYangonClock() {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Yangon",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hourCycle: "h23"
+  }).formatToParts(new Date());
+  const v = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  return {
+    date: `${v.year}-${v.month}-${v.day}`,
+    hour: Number(v.hour),
+    minute: Number(v.minute),
+    second: Number(v.second),
+    minutes: Number(v.hour) * 60 + Number(v.minute)
+  };
+}
 // ====== Telegram API ======
 async function telegramApi(method, payload) {
   const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
@@ -125,13 +142,15 @@ function getYangonDateTime() {
 function registerGroupMember(stats, user) {
   if (!user || user.is_bot || !user.id) return;
   const id = String(user.id);
-  const name = user.username || [user.first_name, user.last_name].filter(Boolean).join(" ") || id;
+  const displayName = [user.first_name, user.last_name].filter(Boolean).join(" ").trim();
+  const name = displayName || (user.username ? `@${user.username}` : id);
   if (!stats.active_members) stats.active_members = {};
   stats.active_members[id] = {
     name,
     username: user.username || "",
     firstName: user.first_name || "",
     lastName: user.last_name || "",
+    active: true,
     joinedOrSeenAt: Date.now()
   };
 
@@ -150,6 +169,16 @@ function removeGroupMember(stats, user) {
   const id = String(user.id);
   if (!stats.active_members) stats.active_members = {};
   delete stats.active_members[id];
+  // 员工退群/被踢后，取消所有尚未完成的加班任务；历史统计完整保留。
+  for (const [taskDate, tasks] of Object.entries(stats.overtime_tasks || {})) {
+    const task = tasks && tasks[id];
+    if (task && !task.completed) {
+      task.active = false;
+      task.cancelledByGroupLeave = true;
+      task.leftGroupAt = Date.now();
+      task.status = "inactive_member";
+    }
+  }
   // 不删除每日/月度统计、history 或 cancel_log，保留完整历史。
 }
 
@@ -181,7 +210,7 @@ async function checkNoForwardUsers() {
 
   const noForwardUsers = [];
   for (const [userId, member] of Object.entries(activeMembers)) {
-    if (exemptIds.has(String(userId))) continue;
+    if (member.active === false || exemptIds.has(String(userId))) continue;
     const hasForwarded = Object.values(history).some(record =>
       String(record.userId) === String(userId) &&
       Number(record.timestamp) >= startTime &&
@@ -199,7 +228,6 @@ async function checkNoForwardUsers() {
   if (!stats.overtime_tasks) stats.overtime_tasks = {};
   if (!stats.overtime_tasks[today]) stats.overtime_tasks[today] = {};
   for (const user of noForwardUsers) {
-    // Idempotent: rerunning the daily check never resets a task or its checkout status.
     if (!stats.overtime_tasks[today][user.id]) {
       stats.overtime_tasks[today][user.id] = {
         userId: user.id,
@@ -208,6 +236,8 @@ async function checkNoForwardUsers() {
         checkedOut: false,
         completed: false,
         alerted: false,
+        active: true,
+        status: "pending",
         requiredMinutes: 30,
         createdAt: Date.now()
       };
@@ -217,7 +247,7 @@ async function checkNoForwardUsers() {
 
   if (noForwardUsers.length === 0) {
     console.log(`✅ No Effective check ${today}: no employees found.`);
-    return;
+    return { sent: true, count: 0 };
   }
 
   const mentionLines = noForwardUsers.map((u, i) =>
@@ -231,9 +261,74 @@ async function checkNoForwardUsers() {
     `⚠️ You had no effective forwards during this period.\n` +
     `⏳ Required Overtime: 30 Minutes\n\n` +
     `Please complete your overtime before checking out.`;
-  await sendMessage(GROUP_ID, text);
+  const sent = await sendMessage(GROUP_ID, text);
+  return { sent: Boolean(sent), count: noForwardUsers.length };
 }
 
+async function finalizeOvertimeTasks(today) {
+  const stats = readData();
+  const tasks = stats.overtime_tasks?.[today] || {};
+  const activeMembers = stats.active_members || {};
+  const overdue = [];
+
+  for (const [userId, task] of Object.entries(tasks)) {
+    if (!task || task.completed || task.active === false || !activeMembers[userId]) continue;
+    task.status = "not_completed_by_deadline";
+    task.finalizedAt = task.finalizedAt || Date.now();
+    task.finalNoticeSent = Boolean(task.finalNoticeSent);
+    overdue.push({
+      id: String(userId),
+      name: task.userName || activeMembers[userId].name || userId,
+      task
+    });
+  }
+
+  if (overdue.length === 0) {
+    if (!stats.scheduler_runs) stats.scheduler_runs = {};
+    if (!stats.scheduler_runs[today]) stats.scheduler_runs[today] = {};
+    stats.scheduler_runs[today].overtime_finalized = true;
+    stats.scheduler_runs[today].overtime_finalized_at = Date.now();
+    writeData(stats);
+    console.log(`✅ Overtime final check ${today}: all tasks completed or inactive.`);
+    return;
+  }
+
+  const unsent = overdue.filter(u => !u.task.finalNoticeSent);
+  if (unsent.length === 0) return;
+
+  const lines = unsent.map((u, i) =>
+    `${i + 1}. <a href="tg://user?id=${u.id}">${escapeHtml(u.name)}</a> (ID: <code>${u.id}</code>)`
+  );
+  const groupText =
+    `🚨 <b>Overtime Completion Check</b>\n` +
+    `📅 Date: ${today}\n` +
+    `⏰ Deadline: 10:00 AM (Yangon)\n\n` +
+    `<b>Employees who have not completed the required 30-minute overtime:</b>\n` +
+    `${lines.join("\n")}\n\n` +
+    `⚠️ Please contact the employees and complete the required overtime.`;
+  const groupSent = await sendMessage(ATTENDANCE_GROUP_ID, groupText);
+
+  // Notify configured admins privately as well as the attendance group.
+  const adminResults = await Promise.all(ADMIN_IDS.map(id =>
+    sendMessage(id,
+      `🚨 Overtime not completed by 10:00 AM\n📅 Date: ${today}\n\n${unsent.map(u => `${u.name} (ID: ${u.id})`).join("\n")}`
+    )
+  ));
+  const adminSent = ADMIN_IDS.length === 0 || adminResults.some(Boolean);
+
+  if (groupSent || adminSent) {
+    for (const user of unsent) {
+      user.task.finalNoticeSent = true;
+      user.task.finalNoticeSentAt = Date.now();
+      user.task.status = "overdue_not_completed";
+    }
+    if (!stats.scheduler_runs) stats.scheduler_runs = {};
+    if (!stats.scheduler_runs[today]) stats.scheduler_runs[today] = {};
+    stats.scheduler_runs[today].overtime_finalized = true;
+    stats.scheduler_runs[today].overtime_finalized_at = Date.now();
+    writeData(stats);
+  }
+}
 // ====== 接收 X-Wallet Work Bot 的 Check Out 事件 ======
 app.post("/api/integrations/attendance/events", async (req, res) => {
   try {
@@ -277,27 +372,33 @@ app.post("/api/integrations/attendance/events", async (req, res) => {
     const eventMinutes = eventHour * 60 + eventMinute;
 
     const task = stats.overtime_tasks?.[today]?.[userId];
-    if (task && !task.completed && eventMinutes >= 9 * 60 + 30 && eventMinutes < 10 * 60) {
+    if (task && task.active !== false && !task.completed && eventMinutes >= 9 * 60 + 30 && eventMinutes < 10 * 60) {
       task.checkedOut = true;
       task.checkedOutAt = eventAt.getTime();
       task.attendanceName = String(payload.employee_name || task.userName || userId);
       task.alerted = true;
       task.alertedAt = Date.now();
+      task.status = "checked_out_before_overtime_complete";
       writeData(stats);
 
       const mentionName = task.userName || task.attendanceName || userId;
       const alert =
-        `⚠️ <a href="tg://user?id=${userId}">${escapeHtml(mentionName)}</a> (ID: <code>${userId}</code>)\n` +
+        `⚠️ <a href="tg://user?id=${userId}">${escapeHtml(mentionName)}</a> (ID: <code>${userId}</code>)\\n` +
         `⚠️ You haven't finished your overtime work yet, please continue working overtime ⚠️`;
       await sendMessage(ATTENDANCE_GROUP_ID, alert);
+      await Promise.all(ADMIN_IDS.map(id =>
+        sendMessage(id, `⚠️ Early overtime checkout detected\\n${mentionName} (ID: ${userId})\\nCheck-out: ${eventLocal}`)
+      ));
       console.log(`⚠️ Overtime checkout alert sent for ${userId} at ${eventLocal}`);
       return res.json({ ok: true, alerted: true });
     }
 
-    if (task && eventMinutes >= 10 * 60) {
+    if (task && task.active !== false && eventMinutes >= 10 * 60) {
       task.checkedOut = true;
       task.completed = true;
+      task.status = "completed";
       task.checkedOutAt = eventAt.getTime();
+      task.completedAt = Date.now();
     }
     writeData(stats);
     return res.json({ ok: true, alerted: false });
@@ -630,32 +731,49 @@ app.listen(PORT, () => {
   console.log(`🛡 Configured admin IDs: ${ADMIN_IDS.length}`);
 });
 
-// ====== 每天定时检查 ======
-let lastRunDate = ""; 
+// ====== 持久化定时任务：09:30 No Effective + 10:00 加班完成检查 ======
+async function runYangonScheduledJobs() {
+  const clock = getYangonClock();
+  const today = clock.date;
+  const stats = readData();
+  if (!stats.scheduler_runs) stats.scheduler_runs = {};
+  if (!stats.scheduler_runs[today]) stats.scheduler_runs[today] = {};
+  const runState = stats.scheduler_runs[today];
 
-setInterval(async () => {
-  const now = new Date();
-  // 核心修正：强制计算缅甸时间 (UTC+6:30)，不论服务器在哪里
-  const mmNow = new Date(now.getTime() + (now.getTimezoneOffset() * 60000) + (390 * 60000));
-
-  const hour = mmNow.getHours();
-  const minute = mmNow.getMinutes();
-  const today = getDate(0);
-
-  // 每天缅甸时间 09:30 检查昨天20:30至今天09:30的转发记录
-  if (hour === 9 && minute === 30 && lastRunDate !== today) {
-    lastRunDate = today;
-    console.log(`☀️ [${today} 09:30] 开始执行 No Effective 与加班任务检查...`);
-    
-    try {
-      // 1. 发送未转发提醒
-      await checkNoForwardUsers(); 
-
-      // 加班任务已在 checkNoForwardUsers 中写入 Railway Volume。
-      // X-Wallet Work Bot 会在员工 Check Out 时通过安全 API 推送事件。
-
-    } catch (err) {
-      console.error("❌ 定时任务执行失败:", err);
+  // 09:30 后执行一次；状态写入 Volume，重启后不会重复发送。
+  if (clock.minutes >= 9 * 60 + 30 && !runState.no_effective_done) {
+    console.log(`☀️ [${today} ${clock.hour}:${String(clock.minute).padStart(2, "0")}] Running No Effective check...`);
+    const result = await checkNoForwardUsers();
+    if (result.sent) {
+      const latest = readData();
+      if (!latest.scheduler_runs) latest.scheduler_runs = {};
+      if (!latest.scheduler_runs[today]) latest.scheduler_runs[today] = {};
+      latest.scheduler_runs[today].no_effective_done = true;
+      latest.scheduler_runs[today].no_effective_done_at = Date.now();
+      latest.scheduler_runs[today].no_effective_count = result.count;
+      writeData(latest);
     }
   }
-}, 10000); // 每 10 秒检查一次，确保不漏掉 09:30 窗口
+
+  // 10:00 后执行一次最终状态检查。若 Railway 在 10:00 后重启，也会补做检查。
+  const latest = readData();
+  const finalState = latest.scheduler_runs?.[today] || {};
+  if (finalState.no_effective_done && clock.minutes >= 10 * 60 && !finalState.overtime_finalized) {
+    console.log(`⏰ [${today}] Running 10:00 overtime completion check...`);
+    await finalizeOvertimeTasks(today);
+  }
+}
+
+// 每 10 秒检查一次；任务完成状态保存在持久化 Volume。
+let scheduledJobsRunning = false;
+setInterval(async () => {
+  if (scheduledJobsRunning) return;
+  scheduledJobsRunning = true;
+  try {
+    await runYangonScheduledJobs();
+  } catch (err) {
+    console.error("❌ Yangon scheduled job failed:", err);
+  } finally {
+    scheduledJobsRunning = false;
+  }
+}, 10000);
