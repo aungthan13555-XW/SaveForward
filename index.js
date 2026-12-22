@@ -6,6 +6,8 @@ import path from "path";
 const app = express();
 app.use(express.json());
 const LATE_GROUP_ID = process.env.LATE_GROUP_ID;
+const ATTENDANCE_GROUP_ID = process.env.ATTENDANCE_GROUP_ID || "-1003303517728";
+const ATTENDANCE_INGEST_SECRET = process.env.ATTENDANCE_INGEST_SECRET || "";
 const ADMIN_IDS = (process.env.ADMIN_IDS || "").split(",").map(id => id.trim()).filter(Boolean);
 
 // ====== 环境变量 ======
@@ -152,60 +154,158 @@ function removeGroupMember(stats, user) {
 }
 
 // ====== 检查未转发用户 (修复版) ======
+function yangonTimestamp(dateText, hour, minute) {
+  const [year, month, day] = dateText.split("-").map(Number);
+  // Yangon is UTC+06:30 year-round.
+  return Date.UTC(year, month - 1, day, hour, minute, 0, 0) - (390 * 60 * 1000);
+}
+
+// ====== 每日 09:30：检查昨晚 20:30 至今天 09:30 的有效转发 ======
 async function checkNoForwardUsers() {
-  const now = new Date();
-  
-  // 1. 获取当前服务器绝对时间戳
-  const currentTs = now.getTime(); 
-  
-  // 2. 计算“17.5小时前”的绝对时间戳 (从中午12:00倒推到昨天18:30，正好是17.5小时)
-  // 17.5 * 60 * 60 * 1000 = 63000000 毫秒
-  const startTime = currentTs - 63000000;
-
   const today = getDate(0);
-  const month = today.slice(0, 7);
-
-  let stats = readData();
-  if (!stats[month]) return;
-
-  // 获取管理员
-  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getChatAdministrators?chat_id=${GROUP_ID}`);
-  const adminData = await res.json();
-  let adminIds = adminData.ok ? adminData.result.map(a => a.user.id.toString()) : [];
-
-  let noForwardUsers = [];
-  const history = stats["history"] || {};
-
+  const yesterday = getDate(-1);
+  const startTime = yangonTimestamp(yesterday, 20, 30);
+  const endTime = yangonTimestamp(today, 9, 30);
+  const stats = readData();
+  const history = stats.history || {};
   const activeMembers = stats.active_members || {};
-  for (let userId in activeMembers) {
-    if (adminIds.includes(userId)) continue;
 
-    // 关键修正：直接用绝对时间戳比对，不管服务器在哪个时区
-    const hasForwarded = Object.values(history).some(record => 
-      record.userId === userId && record.timestamp >= startTime
+  let groupAdminIds = [];
+  try {
+    const adminData = await telegramApi("getChatAdministrators", { chat_id: GROUP_ID });
+    if (adminData.ok) groupAdminIds = adminData.result.map(a => String(a.user.id));
+  } catch (e) {
+    console.error("❌ Cannot retrieve group administrators:", e);
+  }
+  const exemptIds = new Set([...ADMIN_IDS, ...groupAdminIds]);
+
+  const noForwardUsers = [];
+  for (const [userId, member] of Object.entries(activeMembers)) {
+    if (exemptIds.has(String(userId))) continue;
+    const hasForwarded = Object.values(history).some(record =>
+      String(record.userId) === String(userId) &&
+      Number(record.timestamp) >= startTime &&
+      Number(record.timestamp) < endTime &&
+      !record.cancelled
     );
-
     if (!hasForwarded) {
       noForwardUsers.push({
-        id: userId,
-        name: activeMembers[userId].name || stats[month]?.[userId]?.name || userId
+        id: String(userId),
+        name: member.name || stats[today]?.[userId]?.name || userId
       });
     }
   }
 
-  if (noForwardUsers.length === 0) return;
-
-  const chunkSize = 10;
-  for (let i = 0; i < noForwardUsers.length; i += chunkSize) {
-    const chunk = noForwardUsers.slice(i, i + chunkSize);
-    let mentions = chunk.map(u => `<a href="tg://user?id=${u.id}">${u.name}</a>`).join(" ");
-    
-    // ✅ 补全缺失的 text 定义
-    const text = `🚨 <b>未转发任务名单：</b>\n\n${mentions}\n\n请尽快完成转发任务！`;
-    
-    await sendMessage(GROUP_ID, text);
+  if (!stats.overtime_tasks) stats.overtime_tasks = {};
+  if (!stats.overtime_tasks[today]) stats.overtime_tasks[today] = {};
+  for (const user of noForwardUsers) {
+    // Idempotent: rerunning the daily check never resets a task or its checkout status.
+    if (!stats.overtime_tasks[today][user.id]) {
+      stats.overtime_tasks[today][user.id] = {
+        userId: user.id,
+        userName: user.name,
+        reportDate: today,
+        checkedOut: false,
+        completed: false,
+        alerted: false,
+        requiredMinutes: 30,
+        createdAt: Date.now()
+      };
+    }
   }
-} // 闭合 checkNoForwardUsers 函数
+  writeData(stats);
+
+  if (noForwardUsers.length === 0) {
+    console.log(`✅ No Effective check ${today}: no employees found.`);
+    return;
+  }
+
+  const mentionLines = noForwardUsers.map((u, i) =>
+    `${i + 1}. <a href="tg://user?id=${u.id}">${escapeHtml(u.name)}</a> (ID: <code>${u.id}</code>)`
+  );
+  const text =
+    `🚨 <b>No Effective Report</b>\n` +
+    `📅 Date: ${today}\n` +
+    `🕒 Check Window: ${yesterday} 20:30 – ${today} 09:30\n\n` +
+    `<b>Employees with No Effective:</b>\n${mentionLines.join("\n")}\n\n` +
+    `⚠️ You had no effective forwards during this period.\n` +
+    `⏳ Required Overtime: 30 Minutes\n\n` +
+    `Please complete your overtime before checking out.`;
+  await sendMessage(GROUP_ID, text);
+}
+
+// ====== 接收 X-Wallet Work Bot 的 Check Out 事件 ======
+app.post("/api/integrations/attendance/events", async (req, res) => {
+  try {
+    if (!ATTENDANCE_INGEST_SECRET ||
+        req.get("X-Attendance-Secret") !== ATTENDANCE_INGEST_SECRET) {
+      return res.status(401).json({ ok: false, error: "Unauthorized" });
+    }
+
+    const payload = req.body || {};
+    if (payload.action !== "checkout") {
+      return res.json({ ok: true, ignored: true });
+    }
+
+    const sourceGroupId = String(payload.group_chat_id || "");
+    if (sourceGroupId !== String(ATTENDANCE_GROUP_ID)) {
+      return res.status(403).json({ ok: false, error: "Unexpected attendance source group" });
+    }
+    const userId = String(payload.telegram_user_id || "");
+    const eventId = String(payload.event_id || "");
+    if (!userId || !eventId) {
+      return res.status(400).json({ ok: false, error: "Missing user ID or event ID" });
+    }
+
+    const stats = readData();
+    if (!stats.attendance_events_seen) stats.attendance_events_seen = [];
+    if (stats.attendance_events_seen.includes(eventId)) {
+      return res.json({ ok: true, duplicate: true });
+    }
+    stats.attendance_events_seen.push(eventId);
+    if (stats.attendance_events_seen.length > 5000) {
+      stats.attendance_events_seen = stats.attendance_events_seen.slice(-3000);
+    }
+
+    const eventAt = payload.event_at ? new Date(payload.event_at) : new Date();
+    const today = getDate(0);
+    const eventLocal = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Yangon", hour: "2-digit", minute: "2-digit",
+      hourCycle: "h23"
+    }).format(eventAt);
+    const [eventHour, eventMinute] = eventLocal.split(":").map(Number);
+    const eventMinutes = eventHour * 60 + eventMinute;
+
+    const task = stats.overtime_tasks?.[today]?.[userId];
+    if (task && !task.completed && eventMinutes >= 9 * 60 + 30 && eventMinutes < 10 * 60) {
+      task.checkedOut = true;
+      task.checkedOutAt = eventAt.getTime();
+      task.attendanceName = String(payload.employee_name || task.userName || userId);
+      task.alerted = true;
+      task.alertedAt = Date.now();
+      writeData(stats);
+
+      const mentionName = task.userName || task.attendanceName || userId;
+      const alert =
+        `⚠️ <a href="tg://user?id=${userId}">${escapeHtml(mentionName)}</a> (ID: <code>${userId}</code>)\n` +
+        `⚠️ You haven't finished your overtime work yet, please continue working overtime ⚠️`;
+      await sendMessage(ATTENDANCE_GROUP_ID, alert);
+      console.log(`⚠️ Overtime checkout alert sent for ${userId} at ${eventLocal}`);
+      return res.json({ ok: true, alerted: true });
+    }
+
+    if (task && eventMinutes >= 10 * 60) {
+      task.checkedOut = true;
+      task.completed = true;
+      task.checkedOutAt = eventAt.getTime();
+    }
+    writeData(stats);
+    return res.json({ ok: true, alerted: false });
+  } catch (error) {
+    console.error("❌ Attendance integration error:", error);
+    return res.status(500).json({ ok: false, error: "Internal error" });
+  }
+});
 
 // ====== webhook 测试 ======
 app.get("/", (req, res) => {
@@ -539,68 +639,23 @@ setInterval(async () => {
   const mmNow = new Date(now.getTime() + (now.getTimezoneOffset() * 60000) + (390 * 60000));
 
   const hour = mmNow.getHours();
+  const minute = mmNow.getMinutes();
   const today = getDate(0);
 
-  // 只要到了中午 12 点，且今天还没跑过任务
-  if (hour === 12 && lastRunDate !== today) {
-    lastRunDate = today; // 立即锁定，防止重复执行
-    console.log(`☀️ [${today} 12:00] 缅甸时间中午12点，开始执行检查...`);
+  // 每天缅甸时间 09:30 检查昨天20:30至今天09:30的转发记录
+  if (hour === 9 && minute === 30 && lastRunDate !== today) {
+    lastRunDate = today;
+    console.log(`☀️ [${today} 09:30] 开始执行 No Effective 与加班任务检查...`);
     
     try {
       // 1. 发送未转发提醒
       await checkNoForwardUsers(); 
 
-      // 2. 处理加班逻辑（延迟5秒，防止文件读写冲突）
-      setTimeout(async () => {
-        let stats = readData();
-        const yesterday = getDate(-1);
-        const month = today.slice(0, 7);
-        
-        // 计算昨日 18:30 的时间戳（作为判定标准）
-        const yesterday1830 = new Date(mmNow);
-        yesterday1830.setDate(yesterday1830.getDate() - 1);
-        yesterday1830.setHours(18, 30, 0, 0);
-        const startTime = yesterday1830.getTime();
-
-        if (!stats[month]) return;
-        if (!stats["overtime"]) stats["overtime"] = {};
-
-        let notifyList = [];
-        const history = stats["history"] || {};
-
-        const activeMembers = stats.active_members || {};
-        for (let userId in activeMembers) {
-          // 只处理当前仍在群里的员工；已退群/被踢者不再参与加班统计。
-          if (!stats[month][userId]) {
-            stats[month][userId] = { name: activeMembers[userId].name || userId, count: 0 };
-          }
-          // 判定逻辑：检查昨天 18:30 以后是否有转发记录
-          const hasForwarded = Object.values(history).some(record => 
-            record.userId === userId && record.timestamp >= startTime
-          );
-
-          if (hasForwarded) continue; // 转过的跳过
-
-          const userName = activeMembers[userId].name || stats[month][userId].name || userId;
-          const last = stats["overtime"][userId];
-          
-          // 累计加班天数
-          let streak = (last && last.lastDate === yesterday) ? last.streak + 1 : 1;
-          stats["overtime"][userId] = { streak, lastDate: today };
-
-          let otText = streak === 1 ? "加班30分钟" : (streak === 2 ? "加班1小时" : "加班2小时");
-          notifyList.push(`${userName}（第${streak}次）${otText}`);
-        }
-
-        writeData(stats);
-
-        if (notifyList.length > 0) {
-          await sendMessage(LATE_GROUP_ID, "🚨 加班通知\n\n" + notifyList.join("\n") + "\n\n⚠ 连续才累计，断一天重置");
-        }
-      }, 5000);
+      // 加班任务已在 checkNoForwardUsers 中写入 Railway Volume。
+      // X-Wallet Work Bot 会在员工 Check Out 时通过安全 API 推送事件。
 
     } catch (err) {
       console.error("❌ 定时任务执行失败:", err);
     }
   }
-}, 30000); // 每 30 秒检查一次，确保不漏掉 12:00 窗口
+}, 10000); // 每 10 秒检查一次，确保不漏掉 09:30 窗口
