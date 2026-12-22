@@ -311,7 +311,11 @@ async function finalizeOvertimeTasks(today) {
   // Notify configured admins privately as well as the attendance group.
   const adminResults = await Promise.all(ADMIN_IDS.map(id =>
     sendMessage(id,
-      `🚨 Overtime not completed by 10:00 AM\n📅 Date: ${today}\n\n${unsent.map(u => `${u.name} (ID: ${u.id})`).join("\n")}`
+      `🚨 <b>Overtime not completed by 10:00 AM</b>\n` +
+      `📅 Date: ${today}\n\n` +
+      `${unsent.map((u, i) =>
+        `${i + 1}. <a href="tg://user?id=${u.id}">${escapeHtml(u.name)}</a> (ID: <code>${u.id}</code>)`
+      ).join("\n")}`
     )
   ));
   const adminSent = ADMIN_IDS.length === 0 || adminResults.some(Boolean);
@@ -383,11 +387,15 @@ app.post("/api/integrations/attendance/events", async (req, res) => {
 
       const mentionName = task.userName || task.attendanceName || userId;
       const alert =
-        `⚠️ <a href="tg://user?id=${userId}">${escapeHtml(mentionName)}</a> (ID: <code>${userId}</code>)\\n` +
+        `⚠️ <a href="tg://user?id=${userId}">${escapeHtml(mentionName)}</a> (ID: <code>${userId}</code>)\n` +
         `⚠️ You haven't finished your overtime work yet, please continue working overtime ⚠️`;
       await sendMessage(ATTENDANCE_GROUP_ID, alert);
       await Promise.all(ADMIN_IDS.map(id =>
-        sendMessage(id, `⚠️ Early overtime checkout detected\\n${mentionName} (ID: ${userId})\\nCheck-out: ${eventLocal}`)
+        sendMessage(id,
+          `⚠️ Early overtime checkout detected\n` +
+          `<a href="tg://user?id=${userId}">${escapeHtml(mentionName)}</a> (ID: <code>${userId}</code>)\n` +
+          `Check-out: ${eventLocal}`
+        )
       ));
       console.log(`⚠️ Overtime checkout alert sent for ${userId} at ${eventLocal}`);
       return res.json({ ok: true, alerted: true });
@@ -462,14 +470,14 @@ app.post("/", async (req, res) => {
       const runState = testStats.scheduler_runs?.[testToday] || {};
 
       await sendMessage(req.body.message.chat.id,
-        `🧪 <b>SaveForward Admin Test</b>\\n` +
-        `📅 Yangon Date: ${testToday}\\n` +
-        `👥 Active Members: ${activeCount}\\n` +
-        `⏳ Pending Overtime Tasks: ${pendingTasks}\\n` +
-        `🕤 09:30 Check: ${runState.no_effective_done ? "Completed" : "Not completed"}\\n` +
-        `🕙 10:00 Final Check: ${runState.overtime_finalized ? "Completed" : "Not completed"}\\n` +
-        `🔐 Attendance Secret: ${ATTENDANCE_INGEST_SECRET ? "Configured" : "Missing"}\\n\\n` +
-        `Select a test (test messages only; no real attendance/overtime records changed):`,
+        `🧪 <b>SaveForward Admin Test</b>\n` +
+        `📅 Yangon Date: ${testToday}\n` +
+        `👥 Active Members: ${activeCount}\n` +
+        `⏳ Pending Overtime Tasks: ${pendingTasks}\n` +
+        `🕤 09:30 Check: ${runState.no_effective_done ? "Completed" : "Not completed"}\n` +
+        `🕙 10:00 Final Check: ${runState.overtime_finalized ? "Completed" : "Not completed"}\n` +
+        `🔐 Attendance Secret: ${ATTENDANCE_INGEST_SECRET ? "Configured" : "Missing"}\n\n` +
+        `Select a test to run:`,
         { reply_markup: { inline_keyboard: [
           [{ text: "📋 No Effective Report", callback_data: "test:no_effective" }],
           [{ text: "⏱ 30-Minute Overtime", callback_data: "test:overtime" }],
@@ -522,12 +530,12 @@ app.post("/", async (req, res) => {
           .filter(task => task && !task.completed && task.active !== false).length;
         const runState = testStats.scheduler_runs?.[testToday] || {};
         await sendMessage(query.message.chat.id,
-          `🧪 <b>SaveForward Status</b>\\n` +
-          `📅 Yangon Date: ${testToday}\\n` +
-          `👥 Active Members: ${activeCount}\\n` +
-          `⏳ Pending Overtime Tasks: ${pendingTasks}\\n` +
-          `🕤 09:30 Check: ${runState.no_effective_done ? "Completed" : "Not completed"}\\n` +
-          `🕙 10:00 Final Check: ${runState.overtime_finalized ? "Completed" : "Not completed"}\\n` +
+          `🧪 <b>SaveForward Status</b>\n` +
+          `📅 Yangon Date: ${testToday}\n` +
+          `👥 Active Members: ${activeCount}\n` +
+          `⏳ Pending Overtime Tasks: ${pendingTasks}\n` +
+          `🕤 09:30 Check: ${runState.no_effective_done ? "Completed" : "Not completed"}\n` +
+          `🕙 10:00 Final Check: ${runState.overtime_finalized ? "Completed" : "Not completed"}\n` +
           `🔐 Attendance Secret: ${ATTENDANCE_INGEST_SECRET ? "Configured" : "Missing"}`
         );
       } else if (callbackData === "test:no_effective") {
@@ -555,7 +563,7 @@ app.post("/", async (req, res) => {
 
           // Same alert body and mention format as the live checkout integration.
           const alert =
-            `⚠️ <a href="tg://user?id=${testUserId}">${escapeHtml(testUserName)}</a> (ID: <code>${testUserId}</code>)\\n` +
+            `⚠️ <a href="tg://user?id=${testUserId}">${escapeHtml(testUserName)}</a> (ID: <code>${testUserId}</code>)\n` +
             `⚠️ You haven't finished your overtime work yet, please continue working overtime ⚠️`;
           return await sendMessage(ATTENDANCE_GROUP_ID, alert);
         });
@@ -591,7 +599,7 @@ app.post("/", async (req, res) => {
           delete after._admin_test_persistence;
           writeData(after);
           await sendMessage(query.message.chat.id, passed ?
-            `✅ Volume Persistence test passed.\\nData file: ${volumeFile}\\nTest marker was written, read back, and removed.` :
+            `✅ Volume Persistence test passed.\nData file: ${volumeFile}\nTest marker was written, read back, and removed.` :
             `❌ Volume Persistence test failed. Marker could not be read back from ${volumeFile}.`);
         } catch (e) {
           console.error("Volume persistence test failed:", e);
@@ -600,7 +608,7 @@ app.post("/", async (req, res) => {
         }
       } else if (callbackData === "test:forward_group") {
         const sent = await sendMessage(GROUP_ID,
-          "🧪 <b>SaveForward Test</b>\\nAdmin-triggered test message. Normal forwarding statistics are not changed."
+          "🧪 <b>SaveForward Test</b>\nAdmin-triggered test message. Normal forwarding statistics are not changed."
         );
         await sendMessage(query.message.chat.id,
           sent ? "✅ Test message sent to the forwarding group." :
@@ -608,7 +616,7 @@ app.post("/", async (req, res) => {
         );
       } else if (callbackData === "test:attendance_group") {
         const sent = await sendMessage(ATTENDANCE_GROUP_ID,
-          "🧪 <b>SaveForward Attendance Test</b>\\nAdmin-triggered test message. No attendance or overtime records were changed."
+          "🧪 <b>SaveForward Attendance Test</b>\nAdmin-triggered test message. No attendance or overtime records were changed."
         );
         await sendMessage(query.message.chat.id,
           sent ? "✅ Test message sent to the attendance group." :
