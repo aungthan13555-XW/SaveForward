@@ -418,6 +418,42 @@ app.post("/", async (req, res) => {
   try {
     console.log("📩 收到更新:", JSON.stringify(req.body));
 
+    // ====== 管理员专用 /test：仅在机器人私信中运行 ======
+    if (req.body.message?.chat?.type === "private" &&
+        req.body.message?.text?.trim().split(/\\s+/)[0] === "/test") {
+      const testerId = String(req.body.message.from?.id || "");
+      if (!ADMIN_IDS.includes(testerId)) {
+        await sendMessage(req.body.message.chat.id, "⛔ You are not authorized to use /test.");
+        return res.send("ok");
+      }
+
+      const testStats = readData();
+      const testToday = getDate(0);
+      const activeCount = Object.values(testStats.active_members || {})
+        .filter(member => member && member.active !== false).length;
+      const todayTasks = testStats.overtime_tasks?.[testToday] || {};
+      const pendingTasks = Object.values(todayTasks)
+        .filter(task => task && !task.completed && task.active !== false).length;
+      const runState = testStats.scheduler_runs?.[testToday] || {};
+
+      await sendMessage(req.body.message.chat.id,
+        `🧪 <b>SaveForward Admin Test</b>\\n` +
+        `📅 Yangon Date: ${testToday}\\n` +
+        `👥 Active Members: ${activeCount}\\n` +
+        `⏳ Pending Overtime Tasks: ${pendingTasks}\\n` +
+        `🕤 09:30 Check: ${runState.no_effective_done ? "Completed" : "Not completed"}\\n` +
+        `🕙 10:00 Final Check: ${runState.overtime_finalized ? "Completed" : "Not completed"}\\n` +
+        `🔐 Attendance Secret: ${ATTENDANCE_INGEST_SECRET ? "Configured" : "Missing"}\\n\\n` +
+        `Choose a safe test action below:`,
+        { reply_markup: { inline_keyboard: [
+          [{ text: "🔄 Refresh Status", callback_data: "test:status" }],
+          [{ text: "📨 Test Forwarding Group", callback_data: "test:forward_group" }],
+          [{ text: "📨 Test Attendance Group", callback_data: "test:attendance_group" }]
+        ] } }
+      );
+      return res.send("ok");
+    }
+
     // ====== 管理员首次启动 Bot：允许 Bot 向管理员私聊发送 Cancel 按钮 ======
     if (req.body.message?.chat?.type === "private" && req.body.message?.text?.trim() === "/start") {
       const starterId = String(req.body.message.from?.id || "");
@@ -443,7 +479,41 @@ app.post("/", async (req, res) => {
         return res.send("ok");
       }
 
-      if (callbackData.startsWith("cancel:")) {
+      if (callbackData === "test:status") {
+        const testStats = readData();
+        const testToday = getDate(0);
+        const activeCount = Object.values(testStats.active_members || {})
+          .filter(member => member && member.active !== false).length;
+        const todayTasks = testStats.overtime_tasks?.[testToday] || {};
+        const pendingTasks = Object.values(todayTasks)
+          .filter(task => task && !task.completed && task.active !== false).length;
+        const runState = testStats.scheduler_runs?.[testToday] || {};
+        await sendMessage(query.message.chat.id,
+          `🧪 <b>SaveForward Status</b>\\n` +
+          `📅 Yangon Date: ${testToday}\\n` +
+          `👥 Active Members: ${activeCount}\\n` +
+          `⏳ Pending Overtime Tasks: ${pendingTasks}\\n` +
+          `🕤 09:30 Check: ${runState.no_effective_done ? "Completed" : "Not completed"}\\n` +
+          `🕙 10:00 Final Check: ${runState.overtime_finalized ? "Completed" : "Not completed"}\\n` +
+          `🔐 Attendance Secret: ${ATTENDANCE_INGEST_SECRET ? "Configured" : "Missing"}`
+        );
+      } else if (callbackData === "test:forward_group") {
+        const sent = await sendMessage(GROUP_ID,
+          "🧪 <b>SaveForward Test</b>\\nAdmin-triggered test message. Normal forwarding statistics are not changed."
+        );
+        await sendMessage(query.message.chat.id,
+          sent ? "✅ Test message sent to the forwarding group." :
+            "❌ Could not send to the forwarding group. Check bot membership and permissions."
+        );
+      } else if (callbackData === "test:attendance_group") {
+        const sent = await sendMessage(ATTENDANCE_GROUP_ID,
+          "🧪 <b>SaveForward Attendance Test</b>\\nAdmin-triggered test message. No attendance or overtime records were changed."
+        );
+        await sendMessage(query.message.chat.id,
+          sent ? "✅ Test message sent to the attendance group." :
+            "❌ Could not send to the attendance group. Check bot membership and permissions."
+        );
+      } else if (callbackData.startsWith("cancel:")) {
         const fingerprint = callbackData.slice(7);
         const current = readData();
         const record = current.history?.[fingerprint];
