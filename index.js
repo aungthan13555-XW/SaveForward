@@ -9,6 +9,7 @@ const LATE_GROUP_ID = process.env.LATE_GROUP_ID;
 const ATTENDANCE_GROUP_ID = process.env.ATTENDANCE_GROUP_ID || "-1003303517728";
 const ATTENDANCE_INGEST_SECRET = process.env.ATTENDANCE_INGEST_SECRET || "";
 const ADMIN_IDS = (process.env.ADMIN_IDS || "").split(",").map(id => id.trim()).filter(Boolean);
+const ADMIN_ID_SET = new Set(ADMIN_IDS);
 
 // ====== 环境变量 ======
 const BOT_TOKEN = process.env.BOT_TOKEN;
@@ -63,6 +64,29 @@ function getDate(offset = 0) {
   }).formatToParts(base);
   const v = Object.fromEntries(parts.map(p => [p.type, p.value]));
   return `${v.year}-${v.month}-${v.day}`;
+}
+
+// Weekly valid-forward count: Monday through Sunday in Yangon time.
+// Cancelled forwards are excluded; source of truth is persistent history.
+function getWeekStartDate(dateText = getDate(0)) {
+  const [year, month, day] = dateText.split("-").map(Number);
+  const d = new Date(Date.UTC(year, month - 1, day));
+  const daysSinceMonday = (d.getUTCDay() + 6) % 7;
+  d.setUTCDate(d.getUTCDate() - daysSinceMonday);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+}
+
+function getWeeklyForwardCount(stats, userId, dateText = getDate(0)) {
+  const start = getWeekStartDate(dateText);
+  const endDate = new Date(`${start}T00:00:00Z`);
+  endDate.setUTCDate(endDate.getUTCDate() + 7);
+  const end = `${endDate.getUTCFullYear()}-${String(endDate.getUTCMonth() + 1).padStart(2, "0")}-${String(endDate.getUTCDate()).padStart(2, "0")}`;
+  return Object.values(stats.history || {}).filter(record =>
+    String(record.userId) === String(userId) &&
+    !record.cancelled &&
+    record.forwardDate >= start &&
+    record.forwardDate < end
+  ).length;
 }
 
 function getYangonClock() {
@@ -164,6 +188,38 @@ function registerGroupMember(stats, user) {
   else stats[month][id].name = name;
 }
 
+// Admin IDs configured in Railway are always excluded from No Effective,
+// regardless of whether they have sent a message or are currently cached as members.
+function isConfiguredAdmin(userId) {
+  return ADMIN_ID_SET.has(String(userId));
+}
+
+// Backfill a previously existing Finding member when an admin supplies their Telegram ID.
+function registerGroupMemberById(stats, userId, name = "") {
+  const id = String(userId || "").trim();
+  if (!/^\d+$/.test(id)) return false;
+  if (!stats.active_members) stats.active_members = {};
+  const existing = stats.active_members[id] || {};
+  const displayName = String(name || existing.name || id).trim();
+  stats.active_members[id] = {
+    ...existing,
+    name: displayName,
+    username: existing.username || "",
+    firstName: existing.firstName || displayName,
+    lastName: existing.lastName || "",
+    active: true,
+    manuallyRegistered: true,
+    joinedOrSeenAt: existing.joinedOrSeenAt || Date.now()
+  };
+  const today = getDate(0);
+  const month = today.slice(0, 7);
+  if (!stats[today]) stats[today] = {};
+  if (!stats[month]) stats[month] = {};
+  if (!stats[today][id]) stats[today][id] = { name: displayName, count: 0 };
+  if (!stats[month][id]) stats[month][id] = { name: displayName, count: 0 };
+  return true;
+}
+
 function removeGroupMember(stats, user) {
   if (!user || !user.id) return;
   const id = String(user.id);
@@ -210,7 +266,7 @@ async function checkNoForwardUsers() {
 
   const noForwardUsers = [];
   for (const [userId, member] of Object.entries(activeMembers)) {
-    if (member.active === false || exemptIds.has(String(userId))) continue;
+    if (member.active === false || isConfiguredAdmin(userId) || exemptIds.has(String(userId))) continue;
     const hasForwarded = Object.values(history).some(record =>
       String(record.userId) === String(userId) &&
       Number(record.timestamp) >= startTime &&
@@ -641,8 +697,49 @@ app.post("/", async (req, res) => {
       return res.send("ok");
     }
 
+    // Telegram chat_member updates: reliable join/leave state changes when webhook
+    // is configured with allowed_updates including "chat_member".
+    if (req.body.chat_member) {
+      const update = req.body.chat_member;
+      if (String(update.chat?.id) === String(GROUP_ID)) {
+        const user = update.new_chat_member?.user;
+        const oldStatus = update.old_chat_member?.status;
+        const newStatus = update.new_chat_member?.status;
+        const isNowMember = ["member", "administrator", "creator"].includes(newStatus) ||
+          (newStatus === "restricted" && update.new_chat_member?.is_member === true);
+        const wasMember = ["member", "administrator", "creator"].includes(oldStatus) ||
+          (oldStatus === "restricted" && update.old_chat_member?.is_member === true);
+        const memberStats = readData();
+        if (isNowMember && user) registerGroupMember(memberStats, user);
+        else if (wasMember && user && ["left", "kicked"].includes(newStatus)) removeGroupMember(memberStats, user);
+        writeData(memberStats);
+      }
+      return res.send("ok");
+    }
+
     const msg = req.body.message;
     if (!msg) return res.send("ok");
+
+    // Admin-only backfill for legacy Finding members who joined before this bot
+    // tracked membership. Usage in bot private chat: /register <telegram_id> <name>
+    if (msg.chat?.type === "private" && msg.text && ADMIN_ID_SET.has(String(msg.from?.id || ""))) {
+      const registerMatch = msg.text.trim().match(/^\/register\s+(\d+)(?:\s+(.+))?$/i);
+      const unregisterMatch = msg.text.trim().match(/^\/unregister\s+(\d+)$/i);
+      if (registerMatch) {
+        const memberStats = readData();
+        registerGroupMemberById(memberStats, registerMatch[1], registerMatch[2] || "");
+        writeData(memberStats);
+        await sendMessage(msg.chat.id, `✅ Finding member registered for 09:30 check.\nID: <code>${registerMatch[1]}</code>\nName: ${escapeHtml(registerMatch[2] || registerMatch[1])}`);
+        return res.send("ok");
+      }
+      if (unregisterMatch) {
+        const memberStats = readData();
+        removeGroupMember(memberStats, { id: unregisterMatch[1] });
+        writeData(memberStats);
+        await sendMessage(msg.chat.id, `✅ Finding member removed from active detection.\nID: <code>${unregisterMatch[1]}</code>`);
+        return res.send("ok");
+      }
+    }
 
     // ====== 管理员提交 Cancel 原因（私聊） ======
     const senderId = msg.from?.id?.toString();
@@ -690,6 +787,7 @@ app.post("/", async (req, res) => {
 
         const todayKey = getDate(0);
         const todayCount = current[todayKey]?.[record.userId]?.count || 0;
+        const weeklyCount = getWeeklyForwardCount(current, record.userId, todayKey);
         const yesterdayCount = current[getDate(-1)]?.[record.userId]?.count || 0;
         const monthCount = userStats.count;
         const cancelCount = userStats.cancelCount;
@@ -700,6 +798,7 @@ app.post("/", async (req, res) => {
           `📅 Forward Date: ${record.forwardDate || "N/A"}\n` +
           `🕒 Forward Time: ${record.forwardTime || "N/A"}\n` +
           `🌅 Today: ${todayCount}\n` +
+          `📊 This Week: ${weeklyCount}\n` +
           `🌃 Yesterday: ${yesterdayCount}\n` +
           `🧮 Month: ${monthCount}\n` +
           `❌ Cancel: ${cancelCount}\n` +
@@ -857,6 +956,7 @@ if (msg.forward_date) {
     writeData(stats);
 
     const todayCount = stats[today][userId].count;
+    const weeklyCount = getWeeklyForwardCount(stats, userId, today);
     const yesterdayCount = stats[yesterday]?.[userId]?.count || 0;
     const monthCount = stats[month][userId].count;
 
@@ -866,6 +966,7 @@ if (msg.forward_date) {
       `📅 Date: ${today}\n` +
       `🕒 Time: ${forwardTime}\n` +
       `🌅 Today: ${todayCount}\n` +
+      `📊 This Week: ${weeklyCount}\n` +
       `🌃 Yesterday: ${yesterdayCount}\n` +
       `🧮 Month: ${monthCount}\n` +
       `❌ Cancel: ${cancelCount}\n` +
@@ -907,7 +1008,7 @@ const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`🚀 Server running on port ${PORT}`);
   console.log(`💾 Data file: ${FILE}`);
-  console.log(`🛡 Configured admin IDs: ${ADMIN_IDS.length}`);
+  console.log(`🛡 Configured admin IDs (permanent No Effective exemption): ${ADMIN_IDS.length}`);
 });
 
 // ====== 持久化定时任务：09:30 No Effective + 10:00 加班完成检查 ======
