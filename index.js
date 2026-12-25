@@ -358,7 +358,7 @@ async function finalizeOvertimeTasks(today) {
   const groupText =
     `🚨 <b>Overtime Completion Check</b>\n` +
     `📅 Date: ${today}\n` +
-    `⏰ Deadline: 10:00 AM (Yangon)\n\n` +
+    `⏰ Deadline: 10:00 AM\n\n` +
     `<b>Employees who have not completed the required 30-minute overtime:</b>\n` +
     `${lines.join("\n")}\n\n` +
     `⚠️ Please contact the employees and complete the required overtime.`;
